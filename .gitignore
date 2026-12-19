@@ -1,0 +1,11 @@
+*.gguf
+*.safetensors
+*.bin
+*.state
+*.npz
+*.so
+__pycache__/
+.DS_Store
+omlx-home/
+omlx-home-*/
+omlx-venv/
