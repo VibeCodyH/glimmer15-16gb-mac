@@ -190,12 +190,17 @@ def score_and_build(args):
             w = dequant_gguf_tensor(tensors_by_name[name])
             imp = imap.get(name)
             imp_ptr = imp.ctypes.data if imp is not None else 0
+            # Normalize by exact weighted signal energy E_sig = sum(imp * w^2) so ffn_down (~37x smaller activation scale) is not starved
+            w2 = w.astype(np.float64) ** 2
+            esig = float(np.sum(w2 * imp.astype(np.float64)[None, :])) if imp is not None else float(np.sum(w2))
+            esig = max(esig, 1e-12)
             # Sensitivity boost matching llama-quant.cpp (ffn_down is 6x more critical to residual stream!)
             boost = 6.0 if kind == "ffn_down" else (1.5 if kind == "attn_gate" else 1.0)
             entry = {}
             for (b, gs) in [(2, 128), (2, 64), (3, 128), (3, 64), (4, 128)]:
                 err = LIB.oqe_quantize_affine(w.ctypes.data, imp_ptr, N, K, b, gs, 4, 3, 0, 0, 0)
-                entry[f"{b}_{gs}"] = {"err": err * boost, "raw_err": err, "bytes": quant_bytes(N, K, b, gs)}
+                rel_err = err / esig
+                entry[f"{b}_{gs}"] = {"err": rel_err * boost, "raw_err": err, "esig": esig, "rel_err": rel_err, "bytes": quant_bytes(N, K, b, gs)}
             scores[name] = entry
             if (idx + 1) % 25 == 0 or (idx + 1) == len(variable_tensors):
                 print(f"  Scored {idx+1}/{len(variable_tensors)} tensors in {time.time()-t0:.1f}s", flush=True)
