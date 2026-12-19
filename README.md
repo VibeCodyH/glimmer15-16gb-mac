@@ -119,9 +119,17 @@ brew install uv
 
 *(Optional, for the zero-2-bit 32K GGUF preset: `brew install cmake ninja && ./build-llamacpp.sh`.)*
 
-### 2. Place Models in `~/llm/muse-glimmer-1.5-30b/`
+### 2. Download the Winning MLX Combo from Hugging Face (or Build from `Q8_0`)
 
-Either download the pre-quantized artifacts from Hugging Face or build them directly from `ggml-org/Muse-Glimmer-1.5-30B-GGUF` (`Q8_0`) + `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` using the scripts in [`quant/`](quant/):
+```bash
+mkdir -p ~/llm/muse-glimmer-1.5-30b/mlx
+uvx --from huggingface_hub hf download PokeBench/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX \
+  --local-dir ~/llm/muse-glimmer-1.5-30b/mlx/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX
+uvx --from huggingface_hub hf download PokeBench/Muse-Glimmer-1.5-30B-DFlash2-Mix2-MLX \
+  --local-dir ~/llm/muse-glimmer-1.5-30b/mlx/dflash-Meta-QAT-MLX-Mix2
+```
+
+*(Or reproduce the quantization from scratch using `ggml-org/Muse-Glimmer-1.5-30B-GGUF` `Q8_0` + `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` via [`quant/`](quant/):)*
 
 ```bash
 # Compile 16-thread OpenMP oQe least-squares MLX quantizer
