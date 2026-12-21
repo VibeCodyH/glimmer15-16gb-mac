@@ -154,6 +154,14 @@ Verify quality & throughput with the 16-task deterministic suite:
 python3 quant/eval_quality_suite.py --url http://127.0.0.1:8099 --model Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX
 ```
 
+#### Using with Claude Code
+
+When pointing Claude Code at a local `llama-server` / Anthropic `/v1/messages` endpoint, disable the per-turn attribution header so it doesn't invalidate your KV prefix cache on every message:
+
+```bash
+CLAUDE_CODE_ATTRIBUTION_HEADER=0 claude
+```
+
 ---
 
 ## License
