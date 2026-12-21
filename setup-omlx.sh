@@ -16,6 +16,18 @@ fi
 
 uv venv --python 3.12 --clear "$VENV"
 uv pip install --python "$VENV/bin/python" "$OMLX_WHL"
+# Upgrade MLX to 0.33.0 (zero-loss M2 Pro G14 Metal speedups: #4973 split SDPA, #4961 32x32 steel GEMM, #5100 affine_qmv)
+uv pip install --python "$VENV/bin/python" --no-deps --upgrade mlx==0.33.0 mlx-metal==0.33.0
+
+# Apply mlx-vlm PR #3026 (stop prepending duplicate <|begin_of_text|> BOS token on muse_glimmer prompts)
+"$VENV/bin/python" -c '
+import mlx_vlm.utils as u
+p = u.__file__
+s = open(p).read()
+if "\"muse_glimmer\"" not in s and "\"gemma4_unified\"," in s:
+    open(p, "w").write(s.replace("\"gemma4_unified\",", "\"gemma4_unified\",\n        \"muse_glimmer\","))
+    print("Patched mlx_vlm/utils.py with PR #3026 muse_glimmer BOS fix")
+'
 
 "$VENV/bin/python" -c '
 import mlx.core as mx, omlx, mlx_vlm

@@ -2,10 +2,10 @@
 # Muse-Glimmer-1.5-30B (27.85B dense) on a Base 16 GB Apple M2 Pro (Zero sudo, Zero OOM)
 #
 # Presets:
-#   ./serve.sh                  # Default: oMLX v0.8.7 + oQe-9.2G-MLX + dflash-Meta-QAT-MLX-Mix2 (19-34 t/s, 5K+ ctx)
-#   ./serve.sh --solo-mlx       # Fast Solo MLX: oMLX v0.8.7 + oQe-9.2G-MLX (14.6-14.9 t/s, 9.67 GB, +0.0 MiB swap)
-#   ./serve.sh --max-quality    # Zero-2-Bit 32K GGUF: llama.cpp + G15-Cook-10.7G.gguf (9.6 t/s, 87.2% top-1, 1.1 GiB free)
-#   ./serve.sh --mlx-zero2bit   # Zero-2-Bit MLX: oMLX + oQe-10.8G-MLX (PPL 8.40, 9.8 t/s; <=1K prompt on 16 GB, full on 24 GB+)
+#   ./serve.sh                  # Default: oMLX + mlx 0.33.0 + oQe-9.2G-MLX + DFlash-2 Mix2 (16.7-25+ t/s, 5K+ ctx)
+#   ./serve.sh --solo-mlx       # Fast Solo MLX: oMLX + oQe-9.2G-MLX (14.4-15.0 t/s, +0.0 MiB swap)
+#   ./serve.sh --mlx-zero2bit   # Zero-2-Bit MLX: oMLX + mlx 0.33.0 + CPU embed + oQe-10.8G-MLX (PPL 8.40, 15/16 qual, 13.2 t/s, full 5K+ ctx!)
+#   ./serve.sh --max-quality    # Zero-2-Bit 32K GGUF: llama.cpp + magnitudedev IQ3_XXS (PPL 8.19) or G15-Cook-10.7G.gguf (9.6 t/s, 32K ctx)
 #
 # Environment overrides:
 #   G15_HOST=127.0.0.1 G15_PORT=8099 G15_DIR=~/llm/muse-glimmer-1.5-30b OMLX_VENV=~/llm/omlx-venv
@@ -17,7 +17,14 @@ HOST="${G15_HOST:-127.0.0.1}"
 PORT="${G15_PORT:-8099}"
 DIR="${G15_DIR:-$HOME/llm/muse-glimmer-1.5-30b}"
 MLX_DIR="${MLX_DIR:-$DIR/mlx}"
-OMLX_VENV="${OMLX_VENV:-$HOME/llm/omlx-venv}"
+if [ -z "${OMLX_VENV:-}" ]; then
+  if [ -d "$HOME/llm/omlx-venv-v033" ]; then
+    OMLX_VENV="$HOME/llm/omlx-venv-v033"
+  else
+    OMLX_VENV="$HOME/llm/omlx-venv"
+  fi
+fi
+export G15_CPU_EMBED="${G15_CPU_EMBED:-1}"
 LLAMA_BIN="${LLAMA_BIN:-$HOME/llm/llama.cpp/master-glimmer15/llama-server}"
 
 MODE="dflash"
@@ -41,7 +48,11 @@ for arg in "$@"; do
 done
 
 if [ "$MODE" = "llamacpp" ]; then
-  MODEL="${G15_GGUF:-$DIR/G15-Cook-10.7G.gguf}"
+  if [ -z "${G15_GGUF:-}" ] && [ -f "$DIR/community/magnitudedev/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf" ]; then
+    MODEL="$DIR/community/magnitudedev/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf"
+  else
+    MODEL="${G15_GGUF:-$DIR/G15-Cook-10.7G.gguf}"
+  fi
   echo "Starting llama.cpp (Zero-2-Bit Max-Quality 32K Preset): $(basename "$MODEL") on http://$HOST:$PORT"
   exec "$LLAMA_BIN" \
     -m "$MODEL" \
@@ -90,7 +101,11 @@ cat > "$BASE_PATH/settings.json" << 'EOF'
 EOF
 
 if [ "$MODE" = "dflash" ]; then
-  MODEL_ID="${G15_MLX_MODEL:-Muse-Glimmer-1.5-30B-oQe-9.2G-MLX}"
+  if [ -z "${G15_MLX_MODEL:-}" ] && [ -d "$MLX_DIR/Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX" ]; then
+    MODEL_ID="Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX"
+  else
+    MODEL_ID="${G15_MLX_MODEL:-Muse-Glimmer-1.5-30B-oQe-9.2G-MLX}"
+  fi
   DRAFT_PATH="${G15_MLX_DRAFT:-$MLX_DIR/dflash-Meta-QAT-MLX-Mix2}"
   cat > "$BASE_PATH/model_settings.json" << EOF
 {
@@ -112,7 +127,11 @@ if [ "$MODE" = "dflash" ]; then
 EOF
   echo "Starting oMLX (DFlash-2 Fast Preset): $MODEL_ID + $(basename "$DRAFT_PATH") on http://$HOST:$PORT"
 elif [ "$MODE" = "solo-mlx" ]; then
-  MODEL_ID="${G15_MLX_MODEL:-Muse-Glimmer-1.5-30B-oQe-9.2G-MLX}"
+  if [ -z "${G15_MLX_MODEL:-}" ] && [ -d "$MLX_DIR/Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX" ]; then
+    MODEL_ID="Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX"
+  else
+    MODEL_ID="${G15_MLX_MODEL:-Muse-Glimmer-1.5-30B-oQe-9.2G-MLX}"
+  fi
   cat > "$BASE_PATH/model_settings.json" << EOF
 {
   "version": 4,
