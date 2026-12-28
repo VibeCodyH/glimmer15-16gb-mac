@@ -1,162 +1,126 @@
 # Muse-Glimmer-1.5-30B on a Base 16 GB Mac (Zero `sudo`, Zero OOM)
 
-![Muse-Glimmer-1.5-30B M2 Pro 16 GB Benchmark Card](assets/benchmark-card.png)
+![Muse-Glimmer-1.5-30B M2 Pro 16 GB V3 Benchmark Card](assets/benchmark-card.png)
 
-Reproducible recipe, custom imatrix-weighted MLX quantizer (`oQe`), **ATEM-preserving BF16-teacher scale-only DWQ V2** (`quant/dwq_atem_v2.py`), bit-exact Meta QAT MLX DFlash-2 drafter converter, **bit-exact CPU `embed_tokens` offload (`−521 MiB` Metal GPU)**, and a 16-task deterministic benchmark harness for running **Meta's Muse-Glimmer-1.5-30B** (`27.85B` dense text backbone, Apache 2.0) on a base **Apple M2 Pro 16 GB** (`12,124 MiB` default Metal working-set cap, zero `sudo`, no `iogpu.wired_limit_mb` sysctl hacks, `OOM=False`).
+Reproducible recipe, BF16-Hessian **Zero-2-Bit `oQh v1` Hadamard MLX quantizer** ([`quant/oqh_build.py`](quant/oqh_build.py)), **disk-mmapped `embed_tokens`** (`0 MB` GPU/RAM, bit-exact), **0-RAM `ContextCopyOnlyDrafter`** ([`context_copy_drafter.py`](context_copy_drafter.py)), and paged SSD KV prefix caching for running **Meta's Muse-Glimmer-1.5-30B** (`27.85B` dense text backbone, Apache 2.0) on a base **Apple M2 Pro 16 GB** (`11.84 GiB` / `12.71 GB` default Metal working-set cap — **zero `sudo`**, **zero `iogpu.wired_limit_mb` sysctl hacks**, **`OOM=False`**).
 
-Out of the box, Meta's official `INT4-Q4_K` GGUF (`15.69 GB`) spills into swap (`+887 MiB`) and crawls at **`0.08 t/s`** on a 16 GB Mac, and third-party MLX quants start at `12.50+ GiB`. This recipe unlocks **22–34 t/s** on the fast DFlash-2 track **and** full **zero-2-bit 5K+ context at `13.2 t/s`** (with a `15/16` quality score, 100% pass across all coding, math, and tool-calling tasks).
-
----
-
-## What's New in V2 (Dec 20, 2026)
-
-1. **ATEM-Preserving BF16-Teacher Scale-Only DWQ (`oQe-DWQ2-9.2G-MLX`)** ([`quant/dwq_atem_v2.py`](quant/dwq_atem_v2.py) + [`quant/apply_dwq_delta.py`](quant/apply_dwq_delta.py)):
-   - Freezes all 209 RMSNorms, embeddings, `lm_head`, and 8-bit K/V weights; distills only the 2/3/4-bit trunk scales & biases against Meta's full 59 GB BF16 teacher using native Muse Glimmer ATEM trajectories (`to=self` → `<|eom|>` → `to=user` / `<atem:function_calls>` → `<|eot|>`) with **8× KL upweighting on special/control tokens (`id >= 200000`)** and an automated `<|eot|>` stop-token sanity gate.
-   - At the **exact same `9.26 GiB` footprint** (`10.54 GB` loaded with `DFlash2-Mix2`):
-     - **WikiText-2 PPL (16×512 MLX):** **`9.811 → 9.061` (`−0.750 PPL`)** — beats `magnitudedev IQ2_XXS` (`9.192`).
-     - **Forward KL vs. BF16:** **`−38.3%`** on WikiText-2 (`0.4107 → 0.2536`), **`−64.5%`** on held-out ATEM multi-domain val (`0.5179 → 0.1836`), and **`−76.7%`** on `<|eot|>`/`<|eom|>` control tokens (`+22.6pp` control Top-1).
-     - **Higher DFlash-2 acceptance & speed:** `CODE` (`t=1.0` Meta sampling) jumped **`15.1 → 20.2 t/s` (`+33.8%`, `62.9% → 75.3%` accept)**; `CODE` greedy jumped **`14.4 → 17.8 t/s` (`+23.6%`, `61.3% → 71.6%` accept)**; 16-task suite weighted avg jumped **`19.1 → 22.0 t/s` (`+15.2%`, peak `33.3 t/s`)** with **zero quality regression** (`14/16`, 4/4 math, 4/4 tool calling with clean `<|eot|>` stops).
-     - *(Lesson learned: our V1 DWQ run distilled on non-ATEM text with unfrozen RMSNorms and regressed functional quality from `14/16 → 9/16` due to `<|eot|>` drift despite lowering PPL to `9.15`. Freezing norms + native ATEM formatting + 8× control-token weighting completely eliminated the regression.)*
-2. **Bit-Exact CPU `embed_tokens` Offload (`G15_CPU_EMBED=1`)** ([`cpu_embed_patch.py`](cpu_embed_patch.py) + [`omlx_serve_m2.py`](omlx_serve_m2.py)):
-   - Moves `embed_tokens` (`QuantizedEmbedding`) out of Metal GPU wired memory into pageable CPU NumPy arrays: **`−520.9 MiB` Metal GPU saved**, **`0.00e+00` max abs diff**, **0.28 ms** per `B=8` lookup.
-   - **Unlocks Zero-2-Bit `oQe-10.8G-MLX` (PPL `8.401`) for 5K+ context on 16 GB Macs:** previously capped at 1,280 tokens and `9.8 t/s`, it now runs at **`13.2 t/s` (`+34.7%`)**, completes **full 4,562-token 5K cold prefill at `79.2 t/s` / `12.9 t/s` decode (`OOM=False`, `Swap Δ = −148 MiB`)**, and hits **`15/16`** (100% on all coding, math, and tool tasks).
-   - Eliminates short-prompt prefill throttling on `oQe-9.2G` + `DFlash2-Mix2` and triples 5K prefill chunk size (`128 → 352` tokens).
-3. **Zero-Loss `mlx 0.33.0` + `mlx-vlm#3026` + `oMLX#6731/#6103` Runtime Stack** ([`setup-omlx.sh`](setup-omlx.sh)):
-   - `mlx 0.33.0` adds split SDPA from 9 rows on M1/M2 (`#4973` — hits Muse Glimmer's 32Q/2KV = 16 rows/KV head at both `B=1` and `B=8`), 32×32 small-M steel GEMM tiles on M2 Pro (`#4961`), and group-aligned `affine_qmv` (`#5100`).
-   - `mlx-vlm#3026` fixes a **doubled `<|begin_of_text|>` BOS token** bug on Muse Glimmer prompts.
-   - `omlx#6731` preserves top-p cutoff ties; `omlx#6103` slashes DFlash KV-ring memory churn (`+160.9 → +0.8 MiB`/step).
-4. **Community Recipe Verification (`magnitudedev/Muse-Glimmer-1.5-30B-GGUF` `IQ3_XXS`)**:
-   - Independently verified `magnitudedev`'s Block-GPTQ + BF16-teacher QAD `IQ3_XXS` (`10.51 GiB` / `10.0 GiB` Metal GPU w/ CPU `token_embd`) on our M2 Pro 16 GB: **`8.185` WikiText-2 PPL** (lowest PPL of any 16 GB quant tested — beating `G15-Cook-10.7G.gguf` `8.465` and `G15-Cook-11.5G` `8.263`), **`15/16`** quality, **`9.6 t/s`**, `+0.0 MiB` swap Δ, **1.96 GiB Metal free**, full **32K hybrid SWA KV**. `./serve.sh --max-quality` now auto-selects it when present.
+Out of the box, Meta's official `INT4-Q4_K` GGUF (`15.69 GB`) spills into swap and crawls at `0.08 tok/s` on a 16 GB Mac, and `llama.cpp` IQ2/IQ3 GGUFs run at `8.0–9.6 tok/s` (and OOM-crash if paired with DFlash-2 at 3.1bpw). **V3 (`PokeBench/Muse-Glimmer-1.5-30B-oQh-V3-MLX`)** retains **99.2% of 56 GB Full BF16 accuracy (`865/970`)** — tying Ora Computing's `#7` Local LLM Leaderboard `3.1bpw` GGUF to the exact question — while decoding at **13.9–14.0 tok/s** overall (**+62% faster** than Ora 3.1bpw solo), **18.8–19.6 tok/s** on code edits (**2.2× faster**, **0 MB** drafter RAM, **6/6 bit-exact greedy**), and **1.17 s** TTFT on 4K multi-turn follow-ups (**44.6× faster** than 52.15 s cold prefill).
 
 ---
 
-## Hardware & Software Tested
+## What's New in V3 (Dec 28, 2026)
 
-- **Machine:** Apple M2 Pro 14" MacBook Pro, 16 GB unified memory (`200 GB/s` bandwidth, 16-core `applegpu_g14`, `12,124 MiB` default Metal cap, `iogpu.wired_limit_mb = 0`, AC power, `lowpowermode 0`)
-- **OS:** macOS 26.5.2
-- **Fast MLX Runtime:** [`oMLX v0.8.7`](https://github.com/jundot/omlx/releases/tag/v0.8.7) + **`mlx 0.33.0`** + `mlx-vlm` (`#3026` BOS fix) + `oMLX` `#6731`/`#6103` + [`omlx_serve_m2.py`](omlx_serve_m2.py) (`G15_CPU_EMBED=1`, isolated `uv` Python 3.12 venv via [`setup-omlx.sh`](setup-omlx.sh))
-- **32K GGUF Runtime:** `llama.cpp` `master` (`a4e65a8`, includes `#35153` Muse Glimmer 1.5 + `#34202` shared compute buffers) + [`PR #35154`](https://github.com/ggml-org/llama.cpp/pull/35154) (`--cache-type-k-swa f16 --cache-type-v-swa f16` hybrid KV, built via [`build-llamacpp.sh`](build-llamacpp.sh))
+1. **Zero-2-Bit `oQh v1` Hadamard Quantization (`PokeBench/Muse-Glimmer-1.5-30B-oQh-V3-MLX`)** ([`quant/oqh_build.py`](quant/oqh_build.py) + [`quant/oqh_core.py`](quant/oqh_core.py)):
+   - Eliminates **every single 2-bit tensor** (`0 / 418` 2-bit, down from 117 in V1) by moving the 309 trunk linear matrices to **256-block signed Walsh-Hadamard `oQh v1`** (natively fused in [`oMLX v0.8.10.dev1`](https://github.com/jundot/omlx/releases/tag/v0.8.10.dev1) Metal kernels across all 52 layers) with BF16-Hessian GPTQ:
+     - **107 × 8-bit lossless affine (`gs=128`):** all 52 `k_proj`, all 52 `v_proj`, and outlier `o_proj` layers `{5, 31, 48}`
+     - **22 × 4-bit Hadamard `oQh` row-scale (`block=256`):** late-layer `mlp.down_proj` (`L30–51`)
+     - **10 × 4-bit Hadamard `oQh` group-scale (`block=256, gs=128`):** sensitive `o_proj` layers `{0, 1, 2, 4, 6, 30, 32, 49, 50, 51}`
+     - **2 × 4-bit affine (`gs=128`):** `embed_tokens` (disk-mmapped, 0 MB GPU/RAM) and `lm_head`
+     - **277 × 3-bit Hadamard `oQh` row-scale (`block=256`):** all 52 `q_proj`, all 52 `self_attn.gate_proj`, all 52 `mlp.gate_proj`, all 52 `mlp.up_proj`, 39 remaining `o_proj`, and early `mlp.down_proj` (`L0–29`)
+   - **Why pure BF16-Hessian `oQh v1` shipped untuned:** We tested three post-hoc KL/QAT distillation variants on top of V3 (unfrozen-norm scale tuning `851/970`, frozen-norm clean scale polish `854/970`, and layer-wise STE code flipping). Every post-hoc KL tune lowered held-out KL slightly (`0.1166 → 0.1091`) while inflating reasoning token count (`664 → 705`) and losing `11–14` real-answer points. Pure untuned `oQh v1` GPTQ beat every tuned variant at **`865/970` (`99.2%` of 56 GB BF16)** and matched BF16's exact reasoning length (`664` vs `672` avg tokens).
+2. **Disk-Mmapped `embed_tokens` (`G15_DISK_EMBED=1`)** ([`embed_disk_patch.py`](embed_disk_patch.py) + [`omlx_serve_v3.py`](omlx_serve_v3.py)):
+   - Reads the 4-bit `embed_tokens` table (`~714 MB`) straight from the safetensors file via `mmap(MADV_RANDOM)` one row per token — **0 MB Metal GPU / host RAM** and **bit-exact** against stock MLX `QuantizedEmbedding`, bringing V3 down to **`10.32 GB` loaded / `11.4 GB` peak `phys_footprint`** (`OOM=False`).
+   - Also shares the `attn_in` Hadamard rotation across `q_proj` and `self_attn.gate_proj` in all 52 layers.
+3. **Zero-RAM `ContextCopyOnlyDrafter` (`G15_CONTEXT_COPY=1`)** ([`context_copy_drafter.py`](context_copy_drafter.py)):
+   - Hooks `oMLX 0.8.10`'s native suffix-lookup prompt copier + Lightning MTP verifier **without loading a 1.1–1.9 GB neural drafter or allocating drafter KV rings (`0 MB` GPU RAM overhead)**.
+   - On fresh generation, emits 0 drafts so the backbone runs pure `M=1` solo; on repeated symbols/code/edits/reasoning steps, proposes verified multi-token bursts (`7 → 15 → 63` rows) with **6/6 bit-exact greedy match** and exact Leviathan/Chen stochastic acceptance at `t=1.0`.
+   - Real M2 Pro back-to-back A/B vs pure solo: **+9.4%** greedy (`13.9 vs 12.7 tok/s`), **+12.9%** at `t=1.0` (`14.0 vs 12.4 tok/s`), **+19.0%** on high-effort reasoning (`14.55 vs 12.23`), and **+47% to +63%** on code edits (`18.8–19.6 tok/s`).
+4. **44.6× Faster Multi-Turn Chat (`G15_TAIL=1` + Paged SSD KV Cache):**
+   - Keeps paged SSD KV snapshots aligned to the prompt tail with zero hot-RAM pinning (`--hot-cache-max-size 0`), cutting 4K multi-turn follow-up TTFT from **`52.15 s` cold → `1.17 s` / `1.58 s`** (3,994 / 4,015 cached tokens) on base 16 GB.
 
----
-
-## Apples-to-Apples Benchmarks (Apple M2 Pro 16 GB, Clean RAM, Zero `sudo`)
-
-### 1. Full 16-Task Deterministic Quality & Throughput Suite ([`quant/eval_quality_suite.py`](quant/eval_quality_suite.py))
-
-16 deterministic end-to-end tasks (**4 executable Python scripts** run under `subprocess` with unit tests + **4 exact math/combinatorics** + **4 OpenAI tool-calling schema/refusal** + **4 logic/SQL/Python bug puzzles**), greedy decoding, all `OOM=False`:
-
-| Recipe / Backend | Disk / Metal | WikiText-2 PPL ↓ | 16-Task Quality ↑ | Breakdown (`C/M/T/L`) | Suite Avg `t/s` ↑ | Peak `t/s` | Total Wall ↓ |
-|---|---|---:|---:|---|---:|---:|---:|
-| **`oQe-DWQ2-9.2G-MLX` + `Mix2`** (`oMLX`, `mlx 0.33`, `CPU_EMBED`) | **10.37 GiB / 10.54 GB** | **9.061** | **14/16** | `3/4 · 4/4 · 4/4 · 3/4` | **22.0 t/s** | **33.3 t/s** | 574.5s |
-| `oQe-9.2G-MLX` + `Mix2` (`oMLX`, `mlx 0.33`, `CPU_EMBED`) | 10.37 GiB / 10.57 GB | 9.811 | **14/16** | `3/4 · 4/4 · 4/4 · 3/4` | **19.1 t/s** | 25.1 t/s | **548.6s** |
-| **`oQe-10.8G-MLX` Zero-2-Bit** (`oMLX`, `mlx 0.33`, `CPU_EMBED`) | **10.94 / 10.4 GiB** | **8.401** | **15/16** *(100%\*)* | **`4/4 · 4/4 · 4/4 · 3/4`** | **11.8 t/s** | 13.2 t/s | 853.2s |
-| **`magnitudedev IQ3_XXS`** (`llama.cpp`, 32K hybrid KV) | **10.51 / 10.0 GiB** | **8.185** | **15/16** *(100%\*)* | **`4/4 · 4/4 · 4/4 · 3/4`** | 9.5 t/s | 9.6 t/s | 1,117.8s |
-| `magnitudedev IQ2_XXS` + `dflash-Slim` (`llama.cpp`, 32K) | 9.50 / 9.0 GiB | 9.192 | 14/16 | `3/4 · 4/4 · 4/4 · 3/4` | 17.8 t/s | 29.3 t/s | 706.2s |
-| *Rejected V1 DWQ (non-ATEM, unfrozen norms)* | *10.37 GiB / 10.55 GB* | *9.152* | *9/16 (EOS drift)* | *`3/4 · 2/4 · 2/4 · 2/4`* | *27.1 t/s* | *37.1 t/s* | *560.3s* |
-
-*\*Note: Every model hit the `max_tokens=2560` ceiling mid-proof on `logic_water_jug`, so both zero-2-bit tracks (`oQe-10.8G-MLX` and `magnitudedev IQ3_XXS`) went **15/15 (100%)** on every completed task, while both 2-bit tracks missed only `code_async_lru`.*
-
-### 2. Standardized 256-Token + 5K Cold Prefill Suite ([`bench_omlx.py`](bench_omlx.py) & [`bench_llamacpp.py`](bench_llamacpp.py))
-
-Identical prompts (`CODE` 203t→256t, `THINK` 203t→256t, `5K` cold prefill 4,562t→192t, no prompt caching, `OOM=False` unless noted):
-
-| Recipe / Backend | Disk / Metal | KV Cache | Sampling | Swap Δ | Code `tg` | Think `tg` | 5K `pp` / `tg` | Draft Acc (`C/T/5K`) |
-|---|---|---|---|---:|---:|---:|---:|---|
-| Meta Official `INT4-Q4_K.gguf` (`llama.cpp`) | 15.69 GB | 32K hybrid | greedy | +887 MiB | **0.08 t/s** | — | — | — |
-| **`oQe-DWQ2-9.2G-MLX` + `Mix2` (`mlx 0.33`, `CPU_EMBED`)** | **10.37 GiB / 10.54 GB** | **`affine4`** | **greedy** | **−462 MiB** | **17.8 t/s** | **24.1 t/s** | **80.0 / 13.1 t/s** | **71.6% / 80.2% / 62.6%** |
-| **`oQe-DWQ2-9.2G-MLX` + `Mix2` (`mlx 0.33`, `CPU_EMBED`)** | **10.37 GiB / 10.55 GB** | **`affine4`** | **Meta `t=1.0`** | **−128 MiB** | **20.2 t/s** | **17.8 t/s** | **80.1 / 11.8 t/s** | **75.3% / 71.0% / 57.7%** |
-| `oQe-9.2G-MLX` + `Mix2` (`mlx 0.33`, `CPU_EMBED`) | 10.37 GiB / 10.57 GB | `affine4` | greedy | +113 MiB | 16.7 t/s | 19.9 t/s | 80.0 / 13.3 t/s | 68.7% / 75.2% / 62.8% |
-| `oQe-9.2G-MLX` + `Mix2` (`mlx 0.32.5`, V1 baseline) | 10.37 GiB / 10.77 GB | `affine4` | greedy | −308 MiB | 14.4 t/s | 27.0 t/s | 79.5 / 12.4 t/s | 61.3% / 84.7% / 60.0% |
-| **`oQe-10.8G-MLX` Zero-2-Bit (`mlx 0.33`, `CPU_EMBED`)** | **10.94 / 10.4 GiB** | **`affine4`** | **greedy** | **−148 MiB** | **13.2 t/s** | **13.2 t/s** | **79.2 / 12.9 t/s** | — *(PPL 8.40, 15/16)* |
-| *Old `oQe-10.8G-MLX` (`mlx 0.32.5`, GPU embed)* | *10.94 GiB* | *`affine4`* | *greedy* | *+0.0 MiB* | *9.8 t/s* | *9.8 t/s* | *capped @1,280t* | — |
-| **`magnitudedev IQ3_XXS` (`llama.cpp`, CPU embd)** | **10.51 / 10.0 GiB** | **32K hybrid** | **greedy** | **+0.0 MiB** | **9.6 t/s** | **9.6 t/s** | **72.9 / 9.2 t/s** | — *(PPL 8.19, 15/16)* |
-| `G15-Cook-10.7G.gguf` (`llama.cpp`, CPU embd) | 10.69 / 10.0 GiB | 32K hybrid | greedy | −16 MiB | 9.6 t/s | 9.6 t/s | 73.0 / 9.1 t/s | — *(PPL 8.47)* |
-| `magnitudedev IQ2_XXS` + `dflash-Slim` (`llama.cpp`) | 9.50 / 9.0 GiB | 32K hybrid | greedy | +0.0 MiB | 12.7 t/s | 17.6 t/s | 72.4 / 10.0 t/s | 29.6% / 47.4% / 24.5% |
-
-*(Meta recommended sampling: `temperature=1.0, top_p=0.95, top_k=64`.)*
-
-### 3. Exact Fidelity Metrics (WikiText-2 16×512 = 8,192 Tokens & BF16 Teacher Alignment)
-
-| Model | Format | Size (GiB) | 2-Bit Tensors | WikiText-2 PPL ↓ | Forward KL vs BF16 ↓ | Top-1 vs BF16 ↑ |
-|---|---|---:|---:|---:|---:|---:|
-| `meta-models/Muse-Glimmer-1.5-30B` (BF16 Ref) | BF16 | 55.49 | 0 | **7.862** *(Q8_0: 7.768)* | 0.0000 | 100.00% |
-| **`magnitudedev IQ3_XXS`** (Block-GPTQ + QAD) | GGUF `IQ3_XXS` | **10.51** | **0** | **8.185** | *0.0647 (reported)* | *92.48% (reported)* |
-| `G15-Cook-11.5G.gguf` (24 GB+ Mac) | GGUF `IQ3+` | 11.44 | **0** | 8.263 | 0.0746 *(vs Q8_0)* | 89.00% *(vs Q8_0)* |
-| **`Muse-Glimmer-1.5-30B-oQe-10.8G-MLX`** | **MLX `oQe` 3/4/8b** | **10.94** | **0** | **8.401** | — | — *(15/16 qual)* |
-| `G15-Cook-10.7G.gguf` | GGUF `IQ3+` | 10.69 | **0** | 8.465 | 0.1003 *(vs Q8_0)* | 87.23% *(vs Q8_0)* |
-| **`Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX`** *(New Default)* | **MLX `oQe` + ATEM DWQ V2** | **9.26** | 117 / 418 | **9.061** | **0.2536** *(ATEM val: **0.1836**)* | **79.01%** *(ATEM val: **84.54%**)* |
-| `magnitudedev IQ2_XXS` | GGUF `IQ2_XXS` | 8.03 | mixed | 9.192 | *0.1381 (reported)* | *88.45% (reported)* |
-| `Muse-Glimmer-1.5-30B-oQe-9.2G-MLX` *(V1)* | MLX `oQe` 2/3/4/8b | 9.26 | 117 / 418 | 9.811 | 0.4107 *(ATEM val: 0.5179)* | 72.87% *(ATEM val: 75.22%)* |
+*(Note on V2: the earlier V2 README referenced an unpublished `oQe-DWQ2-9.2G-MLX` delta. V3 supersedes both V1 and V2 with publicly downloadable weights, zero 2-bit tensors, and +86 points over V1 on a 970-question benchmark suite.)*
 
 ---
 
-## 16 GB Mac Ecosystem Comparison (Dec 20, 2026)
+## Benchmarks (970-Question Head-to-Head + Real 16 GB M2 Pro)
 
-| Project | Hardware | Method & Weights | Speed | Peak Memory | Notes |
-|---|---|---|---|---|---|
-| **`VibeCodyH/glimmer15-16gb-mac` (this repo)** | **M2 Pro 16 GB** | `oMLX` + `mlx 0.33` + `CPU_EMBED` + `oQe-DWQ2-9.2G-MLX` + `DFlash2-Mix2` *(or zero-2-bit `oQe-10.8G-MLX`)* | **17.8–33.3 t/s** (`22.0` suite avg) · **13.2 t/s** zero-2-bit | **10.54 GB loaded** (`OOM=False`, inside 12,124 MiB cap) | Only sub-10 GiB MLX quant; 2.2×–3.8× faster than alternatives |
-| `atbender/glimmer-1.5-16gb-mac` | M1 Mac mini 16 GB | Selective EXL3 (~3.58 bpw) + custom Metal kernels + 3-bit DFlash-2 | 10.21 t/s short (6.81 t/s @ 16K) | 13.72–14.20 GB *(above default GPU cap)* | ~30 GB disk setup |
-| `Lihaila/muse-glimmer-mac` | M2 Pro 16 GB | `llama.cpp` + `AtomicChat IQ3_XXS` (11.14 GB), no DFlash-2 | 8.9 t/s (4K/16K), 8.7 t/s (32K) | Tight RAM | Uncensored base, no speculative decoding |
+### 1. 970-Question Accuracy Suite (`MATH-320` + `MMLU-Pro-400` + `MBPP-250`)
+
+All models evaluated on the exact same 970 questions with Meta's recommended sampling (`temperature=1.0, top_p=0.95, top_k=64, reasoning_effort=low`, identical per-question seeds; zero test prompts used in calibration). Real Mac decode speeds measured on our base 16 GB Apple M2 Pro (`200 GB/s`, default `11.84 GiB` Metal cap, zero `sudo`):
+
+| Model (16 GB Mac Track) | Format | MATH-320 | MMLU-400 | MBPP-250 | **Total / 970** | vs BF16 | Real 16 GB M2 Pro Speed |
+|---|---|---:|---:|---:|---:|---:|---|
+| Full BF16 (`meta-models/Muse-Glimmer-1.5-30B`) | BF16 (56 GB) | 308/320 | 319/400 | 245/250 | **872 (89.9%)** | 100.0% | N/A (56 GB) |
+| **`PokeBench/Muse-Glimmer-1.5-30B-oQh-V3-MLX` (V3)** | **MLX `oQh v1` (0% 2b)** | **308/320** | **313/400** | **244/250** | **865 (89.2%)** | **99.2%** | **13.9–14.0 t/s (18.8–19.6 edit), 0 OOM** |
+| `oracomputing` `Ora-3.1bpw` (#7 Local LLM LB) | GGUF (10.74 GB) | 305/320 | 315/400 | 245/250 | **865 (89.2%)** | 99.2% | 8.6 t/s solo (**DFlash-2: Metal OOM**) |
+| `oracomputing` `Ora-2.5bpw` (#15 Local LLM LB) | GGUF (8.88 GB) | 303/320 | 310/400 | 240/250 | 853 (87.9%) | 97.8% | 8.5 solo / 11.0–11.6 w/ 1.9 GB DFlash |
+| `magnitudedev` `IQ3_XXS` | GGUF (10.51 GiB) | 290/320 | 307/400 | 246/250 | 843 (86.9%) | 96.7% | 9.6 t/s solo |
+| `ISTA-DASLab` `GSQ-RCO IQ2_XS` | GGUF (10.99 GB) | 292/320 | 310/400 | 236/250 | 838 (86.4%) | 96.1% | 8.0 t/s (on M4) |
+| Public `V1` (`PokeBench/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX`) | MLX `oQe` (117 2b) | 257/320 | 294/400 | 228/250 | 779 (80.3%) | 89.3% | ~14.8 t/s solo |
+
+**Paired sign-test highlights for V3 (`865/970`):**
+- **vs Full 56 GB BF16 (`872/970`):** **no statistically significant drop on any benchmark** — MATH `308 vs 308 (p=1.000)`, MMLU `313 vs 319 (p=0.345)`, MBPP `244 vs 245 (p=1.000)` — closing **92.5%** of the V1→BF16 gap.
+- **vs Ora 3.1bpw (`865/970`):** exact total tie (`MATH +3 p=0.629`, `MMLU -2 p=0.856`, `MBPP -1 p=1.000`) while running **+62% faster overall** and **2.2× faster on edits** on M2 Pro (where Ora 3.1bpw + DFlash-2 crashes with `kIOGPUCommandBufferCallbackErrorOutOfMemory`).
+- **vs Ora 2.5bpw (`853/970`):** **+12 points** ahead across all three suites (`+5` MATH, `+3` MMLU, `+4` MBPP) AND **+20–27% faster** on M2 Pro even against Ora 2.5bpw with its 1.9 GB DFlash-2 drafter.
+- **vs `magnitudedev IQ3_XXS` (`843/970`) & `ISTA GSQ-RCO IQ2_XS` (`838/970`):** **+22** (`MATH +18 p=0.002`) and **+27** (`MATH +16 p=0.007`, `MBPP +8 p=0.039`) at ~1.5–1.8× Apple Silicon speed.
+- **vs Public V1 (`779/970`):** **+86 points** (`MATH +51 p=0.000`, `MMLU +19 p=0.013`, `MBPP +16/-0 p=0.000`, **−34% reasoning tokens**: `664` vs `1,002`).
+
+### 2. Real 16 GB M2 Pro Speed, RAM & OOM Showdown (Same 6 Prompts)
+
+Measured back-to-back on an Apple M2 Pro 16 GB (AC power, default Metal cap, zero `sudo`; note 3 background iOS Simulator processes were active on GPU during this session, so quiet-Mac V3 solo runs ~`14.8 tok/s` and edit bursts reach ~`21–25+ tok/s`):
+
+| 16 GB M2 Pro Config | Greedy Agg | `t=1.0` Agg | `code_new` | `think` | `chat` | `edit` | Status / Footprint |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **V3 `oQh v1` + 0-RAM ContextCopy (MLX)** | **13.9 t/s** | **14.0 t/s** | **13.3–13.7** | **13.3–14.8** | **13.0–13.3** | **18.8–19.6** | **OK (`10.32 GB` loaded, `11.4 GB` peak, 6/6 exact)** |
+| V3 `oQh v1` Pure Solo (MLX) | 12.7 t/s | 12.4 t/s | 12.5–12.7 | 12.2–12.4 | 12.5–12.9 | 12.0–12.8 | OK (`10.42 GB` loaded, `11.6 GB` peak) |
+| Ora `2.5bpw` + 1.9 GB DFlash-2 (`llama.cpp`) | 11.6 t/s | 11.0 t/s | 10.0–12.0 | 10.1–13.3 | 9.1–9.5 | 16.8–17.4 | OK (tight, mean draft len 2.4–3.5) |
+| Ora `3.1bpw` + 1.9 GB DFlash-2 (`llama.cpp`) | **OOM** | **OOM** | — | — | — | — | **Metal OOM (`kIOGPUCommandBufferCallbackErrorOutOfMemory`)** |
+| Ora `3.1bpw` Solo (`llama.cpp`, CPU embed) | 8.6 t/s | 8.6 t/s | 8.6 | 8.6 | 8.6 | 8.5 | OK |
+| Ora `2.5bpw` Solo (`llama.cpp`, CPU embed) | 8.5 t/s | 8.5 t/s | 8.5 | 8.5 | 8.5 | 8.5 | OK |
+
+### 3. Real 16 GB M2 Pro End-to-End Quality & Multi-Turn Verification
+
+- **4K Multi-Turn Chat (`G15_TAIL=1`, paged SSD KV):** Turn 1 (3,996 tok, cold) `52.15 s` → Turn 2 (4,017 tok, **3,994 cached**) **`1.17 s`** → Turn 3 (4,073 tok, **4,015 cached**) **`1.58 s`**.
+- **120-Question Mac MATH Level 4–5 (`jobs2m.jsonl`, `t=1.0`, `ContextCopy=ON`):** **`115/120` (95.8%)**, **0 cut-offs**, **0 OOM** (`phys_max = 11.4 GB`), **45.2 s/Q** (fastest zero-2-bit build on Mac — vs `oQe-10.8G` `47.8 s/Q` and `IQ3_XXS` `59.0 s/Q`, beating Public V1 `110/120` by +5).
+- **30-Question Mac BFCL Tool Calling:** **`28/30` (93.3%)** (matching V1's `28/30`, avg 239 tok / 27.6 s).
 
 ---
 
-## Quick Start
+## Quick Start (Base 16 GB Apple Silicon Mac)
 
-### 1. Install `oMLX v0.8.7` + `mlx 0.33.0` + `mlx-vlm#3026` BOS Fix (Zero `sudo`)
+### 1. Install `oMLX v0.8.10.dev1` + `mlx 0.33.0+` (Zero `sudo`)
 
 ```bash
 brew install uv
 ./setup-omlx.sh
 ```
 
-*(Optional, for the 32K GGUF preset: `brew install cmake ninja && ./build-llamacpp.sh`.)*
+*(Alternatively, install the `oMLX-0.8.10.dev1` `.dmg` into `/Applications/oMLX.app` — `./serve.sh` auto-detects both.)*
 
-### 2. Download Weights (or Reproduce DWQ V2 on a Single L4/A100 GPU)
+### 2. Download V3 Weights (`10.67 GiB` on disk, `10.32 GB` loaded)
 
 ```bash
 mkdir -p ~/llm/muse-glimmer-1.5-30b/mlx
-uvx --from huggingface_hub hf download PokeBench/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX \
-  --local-dir ~/llm/muse-glimmer-1.5-30b/mlx/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX
-uvx --from huggingface_hub hf download PokeBench/Muse-Glimmer-1.5-30B-DFlash2-Mix2-MLX \
-  --local-dir ~/llm/muse-glimmer-1.5-30b/mlx/dflash-Meta-QAT-MLX-Mix2
-
-# Optional: Best-PPL 32K GGUF (8.185 PPL, 15/16 quality)
-uvx --from huggingface_hub hf download magnitudedev/Muse-Glimmer-1.5-30B-GGUF \
-  IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf \
-  --local-dir ~/llm/muse-glimmer-1.5-30b/community/magnitudedev
-```
-
-To reproduce **ATEM-Preserving Scale-Only DWQ V2** (~5.2 Colab L4 compute units, `< 19 GiB` VRAM) and patch `oQe-9.2G-MLX` → `oQe-DWQ2-9.2G-MLX`:
-
-```bash
-# On any 24 GB+ CUDA GPU (streams 55 GiB BF16 teacher layer-by-layer in <6 GiB VRAM):
-python3 quant/dwq_atem_v2.py --n-train 384 --n-val 32 --epochs 1 --batch-size 2 --grad-accum 4 --lr 1.5e-3 --wd 0.05 --ctrl-weight 8.0
-
-# On the Mac (applies the compact 760 MiB FP16 scale+bias delta in ~20s):
-python3 quant/apply_dwq_delta.py \
-  --src ~/llm/muse-glimmer-1.5-30b/mlx/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX \
-  --delta dwq_v2_delta.safetensors \
-  --dst ~/llm/muse-glimmer-1.5-30b/mlx/Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX
+uvx --from huggingface_hub hf download PokeBench/Muse-Glimmer-1.5-30B-oQh-V3-MLX \
+  --local-dir ~/llm/muse-glimmer-1.5-30b/mlx/Muse-Glimmer-1.5-30B-oQh-V3-MLX
 ```
 
 ### 3. Run [`serve.sh`](serve.sh)
 
 ```bash
-./serve.sh                  # Default: oMLX + mlx 0.33 + CPU embed + oQe-DWQ2-9.2G-MLX + DFlash-2 Mix2 (17.8-33.3 t/s, 9.06 PPL, 5K+ ctx)
-./serve.sh --mlx-zero2bit   # Zero-2-Bit MLX: oQe-10.8G-MLX + mlx 0.33 + CPU embed (PPL 8.40, 15/16 qual, 13.2 t/s, full 5K+ ctx!)
-./serve.sh --max-quality    # Max-Quality 32K GGUF: llama.cpp + magnitudedev IQ3_XXS (PPL 8.19, 15/16 qual, 9.6 t/s, 32K ctx)
-./serve.sh --solo-mlx       # Fast Solo MLX: 14.4-15.0 t/s, zero DFlash overhead
+./serve.sh                  # V3 Default: oQh v1 (0% 2-bit, 865/970) + 0-RAM ContextCopy + disk embed + SSD KV cache (14-20 t/s, 1.17s 4K follow-ups)
+./serve.sh --solo-v3        # V3 Pure Solo: oQh v1 without ContextCopy
+./serve.sh --dflash-v1      # Legacy V1 Fast: oQe-9.2G-MLX (2-bit) + DFlash-2 Mix2
+./serve.sh --max-quality    # 32K GGUF: llama.cpp + Ora 3.1bpw / magnitudedev IQ3_XXS (8.6-9.6 t/s, 32K hybrid KV)
 ```
 
-Verify quality & throughput with the 16-task deterministic suite:
+Verify the server with any OpenAI-compatible client at `http://127.0.0.1:8099/v1` (recommended sampling: `temperature=1.0, top_p=0.95, top_k=64`, `chat_template_kwargs: {"reasoning_effort": "low"}`).
+
+### Reproducing V3 Quantization from BF16
+
+On a single 24 GB CUDA GPU (flat ~14.7 GiB VRAM, streams BF16 teacher layer-by-layer):
 
 ```bash
-python3 quant/eval_quality_suite.py --url http://127.0.0.1:8099 --model Muse-Glimmer-1.5-30B-oQe-DWQ2-9.2G-MLX
+python3 quant/oqh_build.py \
+  --preset zero2_d4_wide \
+  --teacher /path/to/Muse-Glimmer-1.5-30B \
+  --calib /path/to/calib.pt \
+  --out ./Muse-Glimmer-1.5-30B-oQh-V3-MLX
 ```
 
 #### Using with Claude Code
 
-When pointing Claude Code at a local `llama-server` / Anthropic `/v1/messages` endpoint, disable the per-turn attribution header so it doesn't invalidate your KV prefix cache on every message:
+When pointing Claude Code at a local server endpoint, disable the per-turn attribution header so it doesn't invalidate your KV prefix cache on every message:
 
 ```bash
 CLAUDE_CODE_ATTRIBUTION_HEADER=0 claude
@@ -164,6 +128,7 @@ CLAUDE_CODE_ATTRIBUTION_HEADER=0 claude
 
 ---
 
-## License
+## License & Attribution
 
-MIT for all scripts, quantizer code, DWQ pipeline, and benchmark harness in this repository. Model weights and drafters follow their upstream Apache 2.0 licenses ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/collections/meta-models/muse-glimmer-15)).
+- Scripts, quantizer code (`quant/oqh_build.py`, `quant/oqh_core.py`), disk embedding offload (`embed_disk_patch.py`), and `ContextCopyOnlyDrafter` (`context_copy_drafter.py`) in this repository are MIT licensed.
+- Model weights follow Meta's upstream Apache 2.0 license and usage policy ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)).
